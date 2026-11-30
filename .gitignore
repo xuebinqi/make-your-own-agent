@@ -1,0 +1,41 @@
+# Devenv
+.devenv*
+devenv.local.nix
+
+# process management artifacts (scripts/)
+agent.pid
+agent.in
+
+# direnv
+.direnv
+
+# pre-commit
+.pre-commit-config.yaml
+
+# Go binaries (anchored to repo root so they don't ignore cmd/agent etc.)
+/bash_tool
+/chat
+/chat_verbose
+/edit_tool
+/list_files
+/read
+/read_verbose
+/agent
+
+# process management artifacts (scripts/)
+agent.pid
+
+# demo files
+fizzbuzz.js
+
+# config with API key
+config.json
+
+# local log files
+*.log
+
+# IDE
+.idea/
+
+# CodeBuddy project data
+.codebuddy/
