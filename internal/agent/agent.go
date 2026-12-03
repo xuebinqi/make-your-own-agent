@@ -43,10 +43,9 @@ type Agent struct {
 	tools          []tools.ToolDefinition
 }
 
-// New creates an Agent from cfg. getUserMessage supplies the terminal
-// REPL's input; it may be nil when the agent is driven by another
-// frontend (e.g. the web server). Session persistence is per-turn: the
-// frontend passes the session store whose conversation it is driving.
+// New creates an Agent from cfg. getUserMessage may be nil when the agent
+// is driven by another frontend; persistence is per-turn via the session
+// store each frontend passes.
 func New(client *anthropic.Client, cfg *config.Config, getUserMessage func() (string, bool), toolSet []tools.ToolDefinition) *Agent {
 	a := &Agent{
 		getUserMessage: getUserMessage,
@@ -77,10 +76,8 @@ func (a *Agent) storeSettings(client *anthropic.Client, cfg *config.Config) {
 	})
 }
 
-// Run starts the interactive terminal REPL with the given initial
-// conversation (nil for a fresh session, or a conversation resumed from a
-// session file), persisting turns to store, and blocks until the user
-// quits (/quit, ctrl-c, ctrl-d) or an error occurs.
+// Run starts the terminal REPL with the given (possibly resumed)
+// conversation, persisting turns to store; blocks until quit or error.
 func (a *Agent) Run(ctx context.Context, conversation []anthropic.MessageParam, store *session.Store) error {
 	logging.Infof("Starting chat session with tools enabled")
 
@@ -140,8 +137,7 @@ func (a *Agent) Run(ctx context.Context, conversation []anthropic.MessageParam, 
 	return nil
 }
 
-// farewell prints the REPL's exit message, pointing at the saved session
-// file so it can be resumed later.
+// farewell prints the exit message with the saved session's path.
 func (a *Agent) farewell(store *session.Store) {
 	fmt.Println("Goodbye!")
 	if store != nil {
@@ -157,19 +153,12 @@ const maxToolRounds = 25
 // a malformed model/gateway output that otherwise ping-pongs endlessly.
 const maxEmptyToolUses = 3
 
-// HandleUserMessage processes one user message: it appends the message to
-// the conversation, runs the model/tool loop until the model stops
-// requesting tools, and writes all display output (streamed text, thinking,
-// tool activity, errors) to w. On success the turn is appended to store
-// (nil disables persistence). It returns the updated conversation, or an
-// error with a partially updated conversation that callers may discard.
-// Both frontends use it: the terminal REPL passes os.Stdout, the web
-// server passes the HTTP response stream; each passes the session store
-// of the conversation it is driving, which is what lets different
-// conversations persist independently (and run concurrently).
+// HandleUserMessage processes one user message: appends it, runs the
+// model/tool loop, writes display output to w, and on success appends the
+// turn to store (nil disables persistence). Returns the updated
+// conversation, or an error with a partial one callers may discard.
 func (a *Agent) HandleUserMessage(ctx context.Context, w io.Writer, conversation []anthropic.MessageParam, input string, store *session.Store) ([]anthropic.MessageParam, error) {
-	// entryLen tracks where this turn's new messages start, so the turn
-	// can be persisted as a delta on top of the replayed history.
+	// entryLen marks where this turn's messages start, persisted as a delta.
 	entryLen := len(conversation)
 	compacted := false
 	// Compact between turns only (never inside the tool loop): the model
@@ -280,10 +269,9 @@ func (a *Agent) HandleUserMessage(ctx context.Context, w io.Writer, conversation
 	return conversation, nil
 }
 
-// persistTurn appends what this turn changed to the session log, if one is
-// given: a compaction event (the new base state) followed by every
-// message the turn added. Turns that returned an error are not persisted,
-// so the log always ends on a state the Messages API would accept.
+// persistTurn appends the turn's messages (preceded by a compaction event
+// when one ran) to the session log; failed turns are never persisted, so
+// the log always ends on an API-valid state.
 func (a *Agent) persistTurn(store *session.Store, compacted bool, base int, conversation []anthropic.MessageParam) {
 	if store == nil {
 		return
@@ -301,9 +289,7 @@ func (a *Agent) persistTurn(store *session.Store, compacted bool, base int, conv
 	}
 }
 
-// PersistClear records a conversation reset (/clear in the REPL, the clear
-// button in the web UI) in the session log; it is a no-op when store is
-// nil.
+// PersistClear records a conversation reset in the session log.
 func (a *Agent) PersistClear(store *session.Store) {
 	if store == nil {
 		return

@@ -175,17 +175,14 @@ func handleSignals(a *agent.Agent, opts options) {
 }
 
 // serveWeb runs the web UI server; it blocks until the process is killed.
-// Conversations are managed per-session by the server itself (created on
-// first message, listed and switchable from the sidebar).
 func serveWeb(a *agent.Agent, opts options) {
 	if err := server.New(a, opts.sessionsDir).Start(opts.httpAddr); err != nil {
 		fatal(err)
 	}
 }
 
-// openSession sets up the session store and the initial conversation:
-// resume a given file (-session), the most recent one (-continue), or
-// start a fresh session file. -session wins when both are given.
+// openSession sets up the REPL session store: resume -session, or the
+// most recent one (-continue), or start fresh. -session wins.
 func openSession(opts options) (*session.Store, []anthropic.MessageParam) {
 	if opts.sessionPath != "" {
 		return resumeSession(opts.sessionPath)
@@ -205,8 +202,7 @@ func openSession(opts options) (*session.Store, []anthropic.MessageParam) {
 	return store, nil
 }
 
-// resumeSession loads a session's conversation and reopens its file for
-// appending, so the resumed run continues the same session log.
+// resumeSession loads a conversation and reopens its file for appending.
 func resumeSession(path string) (*session.Store, []anthropic.MessageParam) {
 	conversation, err := session.Load(path)
 	if err != nil {

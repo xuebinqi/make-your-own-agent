@@ -129,6 +129,7 @@
   }
   header .title { font-size: 15px; font-weight: 600; }
   header .title small { color: var(--text-dim); font-weight: 400; margin-left: 8px; }
+
   #clearBtn {
     border: 1px solid var(--border);
     background: var(--panel);
@@ -225,6 +226,34 @@
     font-size: 12px;
     color: var(--text-dim);
   }
+
+  /* ---- toast ---- */
+  #toast {
+    position: fixed;
+    top: 18px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-6px);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 18px;
+    font-size: 13px;
+    box-shadow: 0 4px 16px rgba(0,0,0,.08);
+    opacity: 0;
+    transition: opacity .25s ease, transform .25s ease;
+    pointer-events: none;
+    z-index: 10;
+    white-space: nowrap;
+  }
+  #toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+  #toast::before {
+    content: "✓ ";
+    color: #1a7f37;
+    font-weight: 600;
+  }
 </style>
 </head>
 <body>
@@ -242,14 +271,14 @@
   <div class="hint">和 agent 聊天吧。它可以读写文件、执行命令、搜索代码。<br>
   回复将在此处流式显示，工具调用会以 tool: / result: 行出现。<br>
   左侧是历史会话，点击可随时切换继续；切换不会打断正在进行的回复，<br>
-  不同会话并行执行、互不干扰。</div>
+  不同会话并行执行、互不干扰。当前会话的 ID 在浏览器地址栏中。</div>
 </div></main>
 <footer>
   <div class="inputbar">
     <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
     <button id="sendBtn">发送</button>
   </div>
-  <div class="tip">回复由 AI 生成，注意甄别 · 每个会话自动保存到 sessions/ 目录 · 侧栏徽标标记回复进行中/已完成</div>
+  <div class="tip">回复由 AI 生成，注意甄别 · 地址栏 /c/ 后即 Session ID，也是 sessions/ 下的文件名 · 会话文件在发出首条消息时创建</div>
 </footer>
 </div>
 <script>
@@ -261,26 +290,37 @@ const newChatBtn = document.getElementById('newChatBtn');
 const sessionList = document.getElementById('sessionList');
 const status = document.getElementById('status');
 
-// A page (re)load always starts a new conversation: sessionId stays null
-// until the first message creates one, or a history item is clicked.
+// 当前会话的 id 存活在 URL 路径 /c/<id>；其文件在首条消息时才创建。
 let sessionId = null;
 
-// Per-conversation in-memory views, so switching is instant and never
-// disturbs a turn in flight: key "__new" holds the not-yet-created
-// conversation; each real session id maps to {messages, streaming, el}
-// where el is the streaming bubble's DOM node while it is on screen.
+// 每个会话一份内存视图 {messages, streaming, el}；el 是流式期间
+// 气泡的 DOM 节点（仅当该视图在屏时存在）。
 const views = {};
-// Session ids with a turn in flight (drives the sidebar badges).
+// 有回合进行中的会话 id（驱动侧栏徽标）。
 const inflight = new Set();
 
-function key() { return sessionId === null ? '__new' : sessionId; }
+const ID_PATTERN = /^session-\d{8}-\d{6}-[0-9a-f]+$/;
+
+function idFromURL() {
+  const m = location.pathname.match(/^\/c\/(.+)$/);
+  if (!m) return null;
+  const id = decodeURIComponent(m[1]);
+  return ID_PATTERN.test(id) ? id : null;
+}
+
+// setURL 更新地址栏；replace 重写当前历史项，否则压入新项，
+// 后退/前进即可在会话间穿行。
+function setURL(id, replace) {
+  const u = '/c/' + id;
+  if (replace) history.replaceState(null, '', u);
+  else history.pushState(null, '', u);
+}
 
 function ensureView(k) {
   if (!views[k]) views[k] = { messages: [], streaming: false, el: null };
   return views[k];
 }
 
-// renderView rebuilds the chat area from a view's message list.
 function renderView(k) {
   const v = ensureView(k);
   chat.innerHTML = '';
@@ -288,8 +328,7 @@ function renderView(k) {
     const bubble = addMsg(m.role === 'user' ? 'user' : 'agent');
     bubble.textContent = m.text;
   }
-  // Keep a handle on the streaming bubble so chunks update the DOM in
-  // place while this view is on screen.
+  // 流式气泡的句柄，供 chunk 原位更新。
   const last = v.messages[v.messages.length - 1];
   if (v.streaming && last && last.role === 'agent') {
     v.el = chat.lastElementChild.querySelector('.bubble');
@@ -322,22 +361,85 @@ function resetChat(hintHTML) {
 
 function updateStatus() {
   if (sessionId === null) {
-    status.textContent = '就绪 · 新会话';
+    status.textContent = '初始化失败，请刷新页面';
     return;
   }
   const v = ensureView(sessionId);
-  status.textContent = '会话 ' + sessionId.slice(-6) + ' · ' +
-    (v.streaming ? '回复中…' : '已完成 · 共 ' + v.messages.length + ' 条');
+  status.textContent = v.streaming ? '回复中…' : (v.messages.length === 0 ? '就绪 · 新会话' : '已完成 · 共 ' + v.messages.length + ' 条');
 }
 
-// ---- session sidebar ----
+// ---- toast ----
+
+let toastTimer = null;
+function showToast(msg) {
+  let el = document.getElementById('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+// ---- 会话分配与路由 ----
+
+// allocateNewSession 开启一个带独立 id 的全新空会话。
+async function allocateNewSession(showHint, push) {
+  let id = null;
+  try {
+    const res = await fetch('/api/session/new', { method: 'POST' });
+    if (res.ok) id = (await res.json()).id;
+  } catch (e) { /* handled below */ }
+  sessionId = id;
+  if (id) {
+    ensureView(id);
+    setURL(id, !push);
+  }
+  if (showHint) {
+    resetChat(id
+      ? '开启新的对话吧。左侧点击历史会话可随时切回继续，切换不会打断正在进行的回复。'
+      : '会话初始化失败，请刷新页面重试。');
+  }
+  updateStatus();
+  loadSessions();
+}
+
+// newChat：当前会话已空时留在原会话（元宝式"已经是最新会话"），
+// 否则开启新会话。
+function newChat() {
+  const v = sessionId !== null ? views[sessionId] : null;
+  const currentIsEmpty = !v || (v.messages.length === 0 && !v.streaming);
+  if (currentIsEmpty) {
+    showToast('已经是最新会话');
+    loadSessions();
+    return;
+  }
+  // 压入历史项，后退可回到上一个会话。
+  allocateNewSession(true, true);
+}
+
+// 页面加载：恢复 URL 中的会话，否则分配新的。
+function init() {
+  const fromURL = idFromURL();
+  if (fromURL) {
+    switchSession(fromURL, { urlSet: true });
+    return;
+  }
+  if (location.pathname !== '/') history.replaceState(null, '', '/');
+  allocateNewSession(true, false);
+}
+
+// ---- 侧栏 ----
 
 async function loadSessions() {
   try {
     const res = await fetch('/api/sessions');
     if (!res.ok) return;
     renderSessions(await res.json() || []);
-  } catch (e) { /* transient — the list refreshes on next action */ }
+  } catch (e) { /* transient */ }
 }
 
 function renderSessions(sessions) {
@@ -349,6 +451,7 @@ function renderSessions(sessions) {
   for (const s of sessions) {
     const item = document.createElement('div');
     item.className = 'session-item' + (s.id === sessionId ? ' active' : '');
+    item.title = s.id;
     const title = document.createElement('div');
     title.className = 's-title';
     title.textContent = s.title;
@@ -378,11 +481,10 @@ function renderSessions(sessions) {
   }
 }
 
-// Switching never interrupts: an in-flight turn keeps streaming in the
-// background (and is persisted when it completes). We just change which
-// view is on screen.
-async function switchSession(id) {
-  if (id === key()) { loadSessions(); return; }
+// 切换不会打断进行中的回合：它仍在后台流式并最终落盘，
+// 变化的只是屏幕上的视图和 URL。
+async function switchSession(id, opts = {}) {
+  if (id === sessionId) { loadSessions(); return; }
   if (!views[id]) {
     try {
       const res = await fetch('/api/session/' + encodeURIComponent(id));
@@ -390,35 +492,40 @@ async function switchSession(id) {
       const data = await res.json();
       views[id] = { messages: (data.messages || []).map(m => ({ role: m.role, text: m.text })), streaming: false, el: null };
     } catch (e) {
-      alert('加载会话失败：' + e.message);
-      return;
+      // 从未发过消息的 id 没有文件：当作该 id 下的空会话。
+      views[id] = { messages: [], streaming: false, el: null };
     }
   }
   sessionId = id;
+  if (!opts.urlSet) setURL(id, false);
   renderView(id);
-  updateStatus();
-  loadSessions();
-}
-
-function newChat() {
-  // An unnamed conversation already streaming: go back to it instead of
-  // spawning a second one.
-  if (sessionId === null) { loadSessions(); return; }
-  sessionId = null;
-  renderView('__new');
-  if (ensureView('__new').messages.length === 0) {
-    resetChat('开启新的对话吧。左侧点击历史会话可随时切回继续，切换不会打断正在进行的回复。');
+  if (views[id].messages.length === 0) {
+    resetChat('这个会话还没有消息，直接发送第一条吧。');
   }
+  sendBtn.disabled = busyNow();
   updateStatus();
   loadSessions();
 }
 
-// ---- chat ----
+// 后退/前进与手动改 URL 同样切换会话。
+window.addEventListener('popstate', () => {
+  const id = idFromURL();
+  if (id && id !== sessionId) switchSession(id, { urlSet: true });
+});
+
+// ---- 聊天 ----
+
+// busyNow：屏幕上的会话是否有回合进行中（其他会话在后台并行）。
+function busyNow() {
+  return sessionId !== null && views[sessionId] && views[sessionId].streaming;
+}
 
 async function send() {
   const text = input.value.trim();
-  if (!text || busyNow()) return;
-  let k = key();
+  if (!text) return;
+  if (sessionId === null) { alert('会话初始化失败，请刷新页面重试。'); return; }
+  if (busyNow()) return;
+  const k = sessionId;
   const v = ensureView(k);
   input.value = '';
   input.style.height = 'auto';
@@ -429,68 +536,42 @@ async function send() {
   renderView(k);
   sendBtn.disabled = true;
   updateStatus();
+  inflight.add(k);
 
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId: sessionId, message: text }),
+      body: JSON.stringify({ sessionId: k, message: text }),
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    // A new conversation gets its id back in the response header; migrate
-    // the unnamed view under its real id.
-    const newId = res.headers.get('X-Session-Id');
-    if (newId && k === '__new') {
-      views[newId] = views['__new'];
-      delete views['__new'];
-      inflight.delete('__new');
-      inflight.add(newId);
-      k = newId;
-      sessionId = newId;
-    } else {
-      inflight.add(k);
-    }
-    const view = views[k];
-    const last = view.messages[view.messages.length - 1];
+    const last = v.messages[v.messages.length - 1];
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       last.text += dec.decode(value, { stream: true });
-      // Update the DOM only when this conversation is on screen; the
-      // view data always advances, so switching back shows everything.
-      if (sessionId === k && view.el) {
-        view.el.textContent = last.text;
+      // 仅当该会话在屏时更新 DOM；数据始终推进，切回即见全部。
+      if (sessionId === k && v.el) {
+        v.el.textContent = last.text;
         chat.parentElement.scrollTop = chat.parentElement.scrollHeight;
       }
     }
   } catch (e) {
-    const view = views[k];
-    const last = view && view.messages[view.messages.length - 1];
+    const last = v.messages[v.messages.length - 1];
     if (last && last.role === 'agent') {
       last.text += (last.text ? '\n' : '') + '[请求失败] ' + e.message;
     }
-    if (sessionId === k) renderView(k);
+    renderView(k);
   } finally {
-    const view = views[k];
-    if (view) {
-      view.streaming = false;
-      view.el = null;
-    }
+    v.streaming = false;
+    v.el = null;
     inflight.delete(k);
     sendBtn.disabled = busyNow();
     if (sessionId === k) updateStatus();
     loadSessions();
   }
-}
-
-// busyNow reports whether the conversation currently on screen has a turn
-// in flight (other conversations may stream in the background — that is
-// exactly what the badges in the sidebar show).
-function busyNow() {
-  const v = views[key()];
-  return !!(v && v.streaming);
 }
 
 sendBtn.addEventListener('click', send);
@@ -526,7 +607,7 @@ clearBtn.addEventListener('click', async () => {
   loadSessions();
 });
 
-loadSessions();
+init();
 input.focus();
 </script>
 </body>
