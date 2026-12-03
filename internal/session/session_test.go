@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 )
@@ -204,8 +205,13 @@ func TestList(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// A second session, newer by file modification time. Ensure the two
-	// mtimes differ so the ordering is deterministic.
+	// A second session, newer. Pin st1's mtime into the past so the
+	// ordering is deterministic even when both files land on the same
+	// clock tick.
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(st1.Path(), past, past); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
 	st2, err := New(dir)
 	if err != nil {
 		t.Fatalf("New: %v", err)

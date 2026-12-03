@@ -4,12 +4,15 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/invopop/jsonschema"
@@ -31,6 +34,11 @@ const maxListEntries = 200
 
 // maxOutputChars caps bash/code_search output sent back to the model.
 const maxOutputChars = 20000
+
+// bashTimeout caps bash command execution: a hung command (e.g. tail -f)
+// would otherwise block the conversation's turn forever. It is a var so
+// tests can shorten it.
+var bashTimeout = 60 * time.Second
 
 // All returns the agent's tool registry.
 func All() []ToolDefinition {
@@ -61,7 +69,7 @@ var ListFilesDefinition = ToolDefinition{
 
 var BashDefinition = ToolDefinition{
 	Name:        "bash",
-	Description: "Execute a bash command and return its output. Use this to run shell commands. Prefer read-only commands unless the user asked for changes.",
+	Description: "Execute a bash command and return its output. Use this to run shell commands. Prefer read-only commands unless the user asked for changes. Commands are capped at 60 seconds and killed after that; split long-running work into steps.",
 	InputSchema: BashInputSchema,
 	Function:    Bash,
 }
@@ -193,8 +201,13 @@ func Bash(input json.RawMessage) (string, error) {
 	}
 
 	logging.Debugf("Executing bash command: %s", bashInput.Command)
-	cmd := exec.Command("bash", "-c", bashInput.Command)
+	ctx, cancel := context.WithTimeout(context.Background(), bashTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-c", bashInput.Command)
 	output, err := cmd.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Sprintf("Command timed out after %s and was killed\nOutput: %s", bashTimeout, truncate(string(output))), nil
+	}
 	if err != nil {
 		return fmt.Sprintf("Command failed with error: %s\nOutput: %s", err.Error(), truncate(string(output))), nil
 	}
