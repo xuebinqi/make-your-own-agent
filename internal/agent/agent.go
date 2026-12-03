@@ -15,6 +15,7 @@ import (
 
 	"make-your-own-agent/internal/config"
 	"make-your-own-agent/internal/logging"
+	"make-your-own-agent/internal/session"
 	"make-your-own-agent/internal/tools"
 )
 
@@ -44,7 +45,8 @@ type Agent struct {
 
 // New creates an Agent from cfg. getUserMessage supplies the terminal
 // REPL's input; it may be nil when the agent is driven by another
-// frontend (e.g. the web server).
+// frontend (e.g. the web server). Session persistence is per-turn: the
+// frontend passes the session store whose conversation it is driving.
 func New(client *anthropic.Client, cfg *config.Config, getUserMessage func() (string, bool), toolSet []tools.ToolDefinition) *Agent {
 	a := &Agent{
 		getUserMessage: getUserMessage,
@@ -75,9 +77,11 @@ func (a *Agent) storeSettings(client *anthropic.Client, cfg *config.Config) {
 	})
 }
 
-// Run starts the interactive terminal REPL and blocks until the user quits
-// (/quit, ctrl-c, ctrl-d) or an error occurs.
-func (a *Agent) Run(ctx context.Context) error {
+// Run starts the interactive terminal REPL with the given initial
+// conversation (nil for a fresh session, or a conversation resumed from a
+// session file), persisting turns to store, and blocks until the user
+// quits (/quit, ctrl-c, ctrl-d) or an error occurs.
+func (a *Agent) Run(ctx context.Context, conversation []anthropic.MessageParam, store *session.Store) error {
 	logging.Infof("Starting chat session with tools enabled")
 
 	s := a.settings.Load()
@@ -87,8 +91,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	fmt.Printf("Model: %s | streaming: %s\n", s.model, streamMode)
 	fmt.Println("Chat with the agent (type /help for commands, ctrl-c or ctrl-d to quit)")
+	if store != nil {
+		if len(conversation) > 0 {
+			fmt.Printf("Session: %s (resumed, %d messages)\n", store.Path(), len(conversation))
+		} else {
+			fmt.Printf("Session: %s\n", store.Path())
+		}
+	}
 
-	var conversation []anthropic.MessageParam
 	for {
 		fmt.Print("\u001b[94mYou\u001b[0m: ")
 		userInput, ok := a.getUserMessage()
@@ -110,23 +120,33 @@ func (a *Agent) Run(ctx context.Context) error {
 			continue
 		case "/clear":
 			conversation = nil
+			a.PersistClear(store)
 			fmt.Println("(conversation history cleared)")
 			continue
 		case "/quit", "/exit":
-			fmt.Println("Goodbye!")
+			a.farewell(store)
 			return nil
 		}
 
 		var err error
-		conversation, err = a.HandleUserMessage(ctx, os.Stdout, conversation, userInput)
+		conversation, err = a.HandleUserMessage(ctx, os.Stdout, conversation, userInput, store)
 		if err != nil {
 			return err
 		}
 	}
 
 	logging.Infof("Chat session ended")
-	fmt.Println("Goodbye!")
+	a.farewell(store)
 	return nil
+}
+
+// farewell prints the REPL's exit message, pointing at the saved session
+// file so it can be resumed later.
+func (a *Agent) farewell(store *session.Store) {
+	fmt.Println("Goodbye!")
+	if store != nil {
+		fmt.Printf("(session saved: %s — resume with: agent -session %s)\n", store.Path(), store.Path())
+	}
 }
 
 // maxToolRounds caps how many tool rounds a single user message may
@@ -140,15 +160,24 @@ const maxEmptyToolUses = 3
 // HandleUserMessage processes one user message: it appends the message to
 // the conversation, runs the model/tool loop until the model stops
 // requesting tools, and writes all display output (streamed text, thinking,
-// tool activity, errors) to w. It returns the updated conversation, or an
+// tool activity, errors) to w. On success the turn is appended to store
+// (nil disables persistence). It returns the updated conversation, or an
 // error with a partially updated conversation that callers may discard.
 // Both frontends use it: the terminal REPL passes os.Stdout, the web
-// server passes the HTTP response stream.
-func (a *Agent) HandleUserMessage(ctx context.Context, w io.Writer, conversation []anthropic.MessageParam, input string) ([]anthropic.MessageParam, error) {
+// server passes the HTTP response stream; each passes the session store
+// of the conversation it is driving, which is what lets different
+// conversations persist independently (and run concurrently).
+func (a *Agent) HandleUserMessage(ctx context.Context, w io.Writer, conversation []anthropic.MessageParam, input string, store *session.Store) ([]anthropic.MessageParam, error) {
+	// entryLen tracks where this turn's new messages start, so the turn
+	// can be persisted as a delta on top of the replayed history.
+	entryLen := len(conversation)
+	compacted := false
 	// Compact between turns only (never inside the tool loop): the model
 	// then sees summary + recent turns + the fresh input.
 	if a.shouldCompact(conversation) {
 		conversation = a.compactConversation(ctx, w, conversation)
+		compacted = true
+		entryLen = len(conversation)
 	}
 	conversation = append(conversation, anthropic.NewUserMessage(anthropic.NewTextBlock(input)))
 
@@ -247,7 +276,41 @@ func (a *Agent) HandleUserMessage(ctx context.Context, w io.Writer, conversation
 
 		logging.Debugf("Received followup response with %d content blocks", len(message.Content))
 	}
+	a.persistTurn(store, compacted, entryLen, conversation)
 	return conversation, nil
+}
+
+// persistTurn appends what this turn changed to the session log, if one is
+// given: a compaction event (the new base state) followed by every
+// message the turn added. Turns that returned an error are not persisted,
+// so the log always ends on a state the Messages API would accept.
+func (a *Agent) persistTurn(store *session.Store, compacted bool, base int, conversation []anthropic.MessageParam) {
+	if store == nil {
+		return
+	}
+	if compacted {
+		if err := store.AppendCompact(conversation[:base]); err != nil {
+			logging.Errorf("Failed to persist compaction: %v", err)
+		}
+	}
+	for _, m := range conversation[base:] {
+		if err := store.AppendMessage(m); err != nil {
+			logging.Errorf("Failed to persist message: %v", err)
+			break
+		}
+	}
+}
+
+// PersistClear records a conversation reset (/clear in the REPL, the clear
+// button in the web UI) in the session log; it is a no-op when store is
+// nil.
+func (a *Agent) PersistClear(store *session.Store) {
+	if store == nil {
+		return
+	}
+	if err := store.AppendClear(); err != nil {
+		logging.Errorf("Failed to persist clear: %v", err)
+	}
 }
 
 // printHelp lists the session commands supported by the REPL.

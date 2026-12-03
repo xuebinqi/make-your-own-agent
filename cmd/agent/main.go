@@ -20,6 +20,7 @@ import (
 	"make-your-own-agent/internal/config"
 	"make-your-own-agent/internal/logging"
 	"make-your-own-agent/internal/server"
+	"make-your-own-agent/internal/session"
 	"make-your-own-agent/internal/tools"
 )
 
@@ -30,6 +31,12 @@ type options struct {
 	logLevel   string // empty: use the config file value
 	stream     optionalBool
 	httpAddr   string // empty: run the terminal REPL; else serve the web UI
+	// sessionPath resumes that session file; empty means start a new one.
+	sessionPath string
+	// continueLatest resumes the most recent session in the sessions dir.
+	continueLatest bool
+	// sessionsDir is where session files are stored.
+	sessionsDir string
 }
 
 // optionalBool is a command-line flag that can be left unset, so the
@@ -62,15 +69,21 @@ func parseOptions() options {
 	configPath := flag.String("config", "config.json", "path to JSON config file")
 	logLevel := flag.String("log-level", "", "minimum log level: debug|info|warn|error (overrides config)")
 	httpAddr := flag.String("http", "", "serve the web UI on this address (e.g. :8080) instead of the terminal REPL")
+	sessionPath := flag.String("session", "", "resume this session file (JSONL) instead of starting a new one")
+	continueLatest := flag.Bool("continue", false, "resume the most recent session in the sessions directory")
+	sessionsDir := flag.String("sessions-dir", "sessions", "directory where session files are stored")
 	var stream optionalBool
 	flag.Var(&stream, "stream", `override the config's "stream" setting (true/false)`)
 	flag.Parse()
 	return options{
-		verbose:    *verbose,
-		configPath: *configPath,
-		logLevel:   *logLevel,
-		stream:     stream,
-		httpAddr:   *httpAddr,
+		verbose:        *verbose,
+		configPath:     *configPath,
+		logLevel:       *logLevel,
+		stream:         stream,
+		httpAddr:       *httpAddr,
+		sessionPath:    *sessionPath,
+		continueLatest: *continueLatest,
+		sessionsDir:    *sessionsDir,
 	}
 }
 
@@ -162,10 +175,49 @@ func handleSignals(a *agent.Agent, opts options) {
 }
 
 // serveWeb runs the web UI server; it blocks until the process is killed.
+// Conversations are managed per-session by the server itself (created on
+// first message, listed and switchable from the sidebar).
 func serveWeb(a *agent.Agent, opts options) {
-	if err := server.New(a).Start(opts.httpAddr); err != nil {
+	if err := server.New(a, opts.sessionsDir).Start(opts.httpAddr); err != nil {
 		fatal(err)
 	}
+}
+
+// openSession sets up the session store and the initial conversation:
+// resume a given file (-session), the most recent one (-continue), or
+// start a fresh session file. -session wins when both are given.
+func openSession(opts options) (*session.Store, []anthropic.MessageParam) {
+	if opts.sessionPath != "" {
+		return resumeSession(opts.sessionPath)
+	}
+	if opts.continueLatest {
+		latest, err := session.Latest(opts.sessionsDir)
+		if err != nil {
+			fatal(err)
+		}
+		return resumeSession(latest)
+	}
+	store, err := session.New(opts.sessionsDir)
+	if err != nil {
+		fatal(err)
+	}
+	logging.Infof("Session file: %s", store.Path())
+	return store, nil
+}
+
+// resumeSession loads a session's conversation and reopens its file for
+// appending, so the resumed run continues the same session log.
+func resumeSession(path string) (*session.Store, []anthropic.MessageParam) {
+	conversation, err := session.Load(path)
+	if err != nil {
+		fatal(err)
+	}
+	store, err := session.Open(path)
+	if err != nil {
+		fatal(err)
+	}
+	logging.Infof("Resuming session %s (%d messages)", path, len(conversation))
+	return store, conversation
 }
 
 func main() {
@@ -187,7 +239,8 @@ func main() {
 	toolSet := tools.All()
 	logging.Debugf("Initialized %d tools", len(toolSet))
 
-	// In web mode the REPL is idle; the server drives the agent instead.
+	// In web mode the REPL is idle; the server drives the agent instead
+	// and manages conversations itself (created on first message).
 	var getUserMessage func() (string, bool)
 	if opts.httpAddr == "" {
 		getUserMessage = stdinReader()
@@ -196,10 +249,15 @@ func main() {
 	handleSignals(a, opts)
 
 	if opts.httpAddr != "" {
+		if opts.sessionPath != "" || opts.continueLatest {
+			logging.Warnf("-session/-continue apply to the terminal REPL; the web UI manages sessions at runtime")
+		}
 		serveWeb(a, opts)
 		return
 	}
-	if err := a.Run(context.Background()); err != nil {
+	store, conversation := openSession(opts)
+	defer store.Close()
+	if err := a.Run(context.Background(), conversation, store); err != nil {
 		fmt.Printf("Error: %s\n", err.Error())
 	}
 }

@@ -142,6 +142,29 @@ export ANTHROPIC_API_KEY="你的-api-key"
 
 ---
 
+## 💾 会话持久化
+
+对话以追加式 JSONL 文件保存在 `sessions/` 目录下（一行一个事件，已加入 .gitignore）：
+
+```bash
+go run ./cmd/agent                 # 新建一个会话文件
+go run ./cmd/agent -continue       # 恢复最近一次会话
+go run ./cmd/agent -session sessions/session-20260101-000000-abc123.jsonl
+go run ./cmd/agent -http :8080 -continue   # Web 模式，恢复最近会话
+```
+
+压缩和 `/clear` 以事件形式记录（绝不重写历史），恢复的对话保持一致；崩溃最多损坏最后一行，加载时自动跳过。
+
+### 🗂️ 多会话 Web UI
+
+Web 模式（`-http :8080`）下，侧边栏列出历史会话：每次刷新默认开启新对话，点击历史条目即可切换并继续。不同会话之间**并行执行、互不干扰**——一个会话的回合不会阻塞另一个。
+
+```bash
+go run ./cmd/agent -http :8080   # 打开 http://localhost:8080
+```
+
+---
+
 ## 🏁 从基础开始
 
 ### 1. `chat.go`——基础聊天

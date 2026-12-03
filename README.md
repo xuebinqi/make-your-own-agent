@@ -146,6 +146,29 @@ export ANTHROPIC_API_KEY="your-api-key-here"
 
 ---
 
+## 💾 Session Persistence
+
+Conversations are saved as append-only JSONL files under `sessions/` (one event per line, git-ignored):
+
+```bash
+go run ./cmd/agent                 # starts a new session file
+go run ./cmd/agent -continue       # resumes the most recent session
+go run ./cmd/agent -session sessions/session-20260101-000000-abc123.jsonl
+go run ./cmd/agent -http :8080 -continue   # web UI, resuming the latest session
+```
+
+Compaction and `/clear` are recorded as events — never by rewriting history — so a resumed conversation stays consistent, and a crash can corrupt at most the final line (skipped on load).
+
+### 🗂️ Multi-Session Web UI
+
+In web mode (`-http :8080`), the sidebar lists past conversations: each page load starts a fresh conversation, clicking a history entry switches to it and continues where it left off. Different conversations run **in parallel** — turns in one conversation never block another.
+
+```bash
+go run ./cmd/agent -http :8080   # open http://localhost:8080
+```
+
+---
+
 ## 🏁 Start with the Basics
 
 ### 1. `chat.go` — Basic Chat

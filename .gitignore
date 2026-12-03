@@ -34,6 +34,9 @@ config.json
 # local log files
 *.log
 
+# session files (contain conversation history)
+/sessions/
+
 # IDE
 .idea/
 
