@@ -185,6 +185,23 @@
     word-break: break-word;
   }
   .msg.user .bubble { background: var(--user); color: var(--user-text); border-bottom-right-radius: 4px; }
+  .msg.user .bubble { position: relative; }
+  .edit-btn {
+    position: absolute; right: 6px; bottom: 6px;
+    opacity: 0; transition: opacity .15s;
+    background: rgba(255,255,255,.25); border: none; border-radius: 4px;
+    color: #fff; font-size: 11px; cursor: pointer; padding: 1px 7px;
+  }
+  .msg.user:hover .edit-btn { opacity: .9; }
+  .edit-area {
+    width: 100%; font: inherit; font-size: 14px; line-height: 1.6;
+    border: none; outline: none; resize: vertical; background: transparent;
+    color: #fff; min-height: 56px;
+  }
+  .edit-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+  .edit-actions button { border: none; border-radius: 6px; padding: 4px 14px; font-size: 12.5px; cursor: pointer; }
+  .edit-cancel { background: rgba(255,255,255,.2); color: #fff; }
+  .edit-send { background: #fff; color: var(--user); font-weight: 600; }
   .msg.agent .bubble { background: var(--panel); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
   .msg.agent .bubble:empty::after {
     content: "…";
@@ -569,6 +586,7 @@ function renderView(k) {
       addVersionSwitcher(bubble, m);
     } else {
       bubble.textContent = m.text;
+      if (!isResultEcho && m.id && !v.streaming) addEditButton(bubble, k, m);
     }
   }
   if (!v.streaming) addRegenerateButton(v);
@@ -627,6 +645,65 @@ function addRegenerateButton(v) {
   btn.addEventListener('click', regenerate);
   row.appendChild(btn);
   bubble.appendChild(row);
+}
+
+// addEditButton：用户消息悬停显示"✏️ 编辑"，点击进入行内编辑。
+function addEditButton(bubble, k, m) {
+  if (bubble.querySelector('.edit-btn')) return;
+  const btn = document.createElement('button');
+  btn.className = 'edit-btn';
+  btn.textContent = '✏️ 编辑';
+  btn.addEventListener('click', () => editUserMessage(k, m, bubble));
+  bubble.appendChild(btn);
+}
+
+// editUserMessage：把用户消息变成行内编辑器；发送后从该消息处重新
+// 分支（原分支保留，可 ‹ › 切回）。
+function editUserMessage(k, m, bubble) {
+  if (busyNow()) return;
+  const v = ensureView(k);
+  if (v.messages.indexOf(m) < 0) return;
+
+  bubble.innerHTML = '';
+  const ta = document.createElement('textarea');
+  ta.className = 'edit-area';
+  ta.value = m.text;
+  const row = document.createElement('div');
+  row.className = 'edit-actions';
+  const cancel = document.createElement('button');
+  cancel.className = 'edit-cancel';
+  cancel.textContent = '取消';
+  const sendBtn2 = document.createElement('button');
+  sendBtn2.className = 'edit-send';
+  sendBtn2.textContent = '发送';
+  row.appendChild(cancel);
+  row.appendChild(sendBtn2);
+  bubble.appendChild(ta);
+  bubble.appendChild(row);
+  ta.focus();
+
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendBtn2.click(); }
+    if (e.key === 'Escape') cancel.click();
+  });
+  cancel.addEventListener('click', () => renderView(k));
+  sendBtn2.addEventListener('click', async () => {
+    const text = ta.value.trim();
+    if (!text) { renderView(k); return; }
+    const idx = v.messages.indexOf(m);
+    if (idx < 0) return;
+    v.messages.length = idx;
+    v.messages.push({ role: 'user', text });
+    v.messages.push({ role: 'agent', text: '', thinking: '' });
+    v.streaming = true;
+    renderView(k);
+    sendBtn.disabled = true;
+    updateStatus();
+    inflight.add(k);
+    loadSessions();
+    await runTurn(k, '/api/edit', { sessionId: k, node: m.id, message: text });
+    if (sessionId === k) refreshCurrent(k);
+  });
 }
 
 function addMsg(role) {
@@ -924,6 +1001,7 @@ async function send() {
   inflight.add(k);
   loadSessions();
   await runTurn(k, '/api/chat', { sessionId: k, message: text });
+  if (sessionId === k) refreshCurrent(k);
 }
 
 // regenerate：重做最后一个回合。向前找到最后一条真实提问（跳过

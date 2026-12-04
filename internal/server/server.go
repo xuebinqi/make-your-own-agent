@@ -72,6 +72,7 @@ func (s *Server) Start(addr string) error {
 	mux.HandleFunc("/api/session/", s.handleSession)
 	mux.HandleFunc("/api/chat", s.handleChat)
 	mux.HandleFunc("/api/regenerate", s.handleRegenerate)
+	mux.HandleFunc("/api/edit", s.handleEdit)
 	mux.HandleFunc("/api/clear", s.handleClear)
 	logging.Infof("Web UI listening on http://%s (multi-session, SIGHUP still reloads config)", displayAddr(addr))
 	return http.ListenAndServe(addr, mux)
@@ -379,6 +380,68 @@ func (s *Server) handleRegenerate(w http.ResponseWriter, r *http.Request) {
 	conversation := cs.tree.Path()
 	cs.generating.Store(true)
 	updated, err := s.agent.HandleUserMessage(r.Context(), out, conversation, text, cs.store)
+	cs.generating.Store(false)
+	if err != nil {
+		fmt.Fprintf(out, "\n[error] %v\n", err)
+		return
+	}
+	syncTree(cs.tree, conversation, updated)
+}
+
+// handleEdit rewrites one of the conversation's user messages and re-runs
+// from there: the branch rewinds to the edited message's parent (the new
+// message becomes its sibling), and everything after grows anew. The
+// original branch stays in the tree, switchable via version arrows. The
+// response streams like /api/chat.
+func (s *Server) handleEdit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		SessionID string `json:"sessionId"`
+		Node      string `json:"node"`
+		Message   string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+		!session.ValidID(req.SessionID) || req.Node == "" || req.Message == "" {
+		http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+		return
+	}
+	cs, err := s.loadSession(req.SessionID)
+	if err != nil {
+		http.Error(w, `{"error":"session not found"}`, http.StatusNotFound)
+		return
+	}
+
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	out := &flushWriter{w: w, flusher: flusher}
+
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.generating.Load() {
+		http.Error(w, `{"error":"回复进行中，请稍候"}`, http.StatusConflict)
+		return
+	}
+	node := cs.tree.Node(req.Node)
+	if node == nil || string(node.Msg.Role) != "user" || userText(node.Msg) == "" {
+		http.Error(w, `{"error":"该消息不可编辑"}`, http.StatusBadRequest)
+		return
+	}
+
+	// Rewind to the edited message's parent: the new message grows as its
+	// sibling, and the original branch stays switchable.
+	rewindTo := node.Parent
+	cs.tree.SetCursor(rewindTo)
+	if err := cs.store.AppendCursor(rewindTo); err != nil {
+		logging.Errorf("Failed to persist edit rewind: %v", err)
+	}
+	conversation := cs.tree.Path()
+	cs.generating.Store(true)
+	updated, err := s.agent.HandleUserMessage(r.Context(), out, conversation, req.Message, cs.store)
 	cs.generating.Store(false)
 	if err != nil {
 		fmt.Fprintf(out, "\n[error] %v\n", err)
