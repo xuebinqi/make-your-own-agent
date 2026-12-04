@@ -41,6 +41,8 @@ type Agent struct {
 	settings       atomic.Pointer[settings]
 	getUserMessage func() (string, bool)
 	tools          []tools.ToolDefinition
+	// sem bounds concurrent model calls (see retry.go).
+	sem chan struct{}
 }
 
 // New creates an Agent from cfg. getUserMessage may be nil when the agent
@@ -50,6 +52,7 @@ func New(client *anthropic.Client, cfg *config.Config, getUserMessage func() (st
 	a := &Agent{
 		getUserMessage: getUserMessage,
 		tools:          toolSet,
+		sem:            make(chan struct{}, maxConcurrentCalls),
 	}
 	a.storeSettings(client, cfg)
 	return a
@@ -377,6 +380,15 @@ func (a *Agent) callModel(ctx context.Context, w io.Writer, conversation []anthr
 	logging.Debugf("==== >>>> Full request: sending %d messages to model ====", len(conversation))
 	logJSON(conversation)
 
+	// Bound concurrent model calls; waiting yields to a canceled context
+	// (e.g. the browser disconnecting) immediately.
+	select {
+	case a.sem <- struct{}{}:
+		defer func() { <-a.sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
 	if s.stream {
 		return a.callModelStream(ctx, s.client, params, w)
 	}
@@ -387,7 +399,9 @@ func (a *Agent) callModel(ctx context.Context, w io.Writer, conversation []anthr
 // shot to w. Callers rely on both response modes rendering here so the
 // frontend stays agnostic of the transport.
 func (a *Agent) callModelBlocking(ctx context.Context, client *anthropic.Client, params anthropic.MessageNewParams, w io.Writer) (*anthropic.Message, error) {
-	message, err := client.Messages.New(ctx, params)
+	message, err := withRetry(ctx, w, func() (*anthropic.Message, error) {
+		return client.Messages.New(ctx, params)
+	})
 	if err != nil {
 		logging.Errorf("API call failed: %v", err)
 		return nil, err
@@ -418,6 +432,16 @@ func (a *Agent) callModelBlocking(ctx context.Context, client *anthropic.Client,
 // input_json_delta events, and the fully assembled message is returned
 // once the stream ends. All display output goes to w.
 func (a *Agent) callModelStream(ctx context.Context, client *anthropic.Client, params anthropic.MessageNewParams, w io.Writer) (*anthropic.Message, error) {
+	// Retry wraps the whole stream: a flaky stream restarts from scratch
+	// (partial output above stays visible; the new attempt re-streams
+	// the full response).
+	return withRetry(ctx, w, func() (*anthropic.Message, error) {
+		return a.consumeStream(ctx, client, params, w)
+	})
+}
+
+// consumeStream opens one streaming request and assembles its message.
+func (a *Agent) consumeStream(ctx context.Context, client *anthropic.Client, params anthropic.MessageNewParams, w io.Writer) (*anthropic.Message, error) {
 	stream := client.Messages.NewStreaming(ctx, params)
 	defer stream.Close()
 

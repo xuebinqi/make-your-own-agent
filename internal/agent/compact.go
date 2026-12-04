@@ -94,7 +94,9 @@ func (a *Agent) compactConversation(ctx context.Context, w io.Writer, conversati
 		Messages:  summarize,
 	}
 	logging.Debugf("Compacting: summarizing %d of %d messages", len(toSummarize), len(conversation))
-	summaryMessage, err := s.client.Messages.New(ctx, params)
+	summaryMessage, err := withRetry(ctx, w, func() (*anthropic.Message, error) {
+		return s.client.Messages.New(ctx, params)
+	})
 	if err != nil {
 		logging.Errorf("Compaction failed, keeping full history: %v", err)
 		fmt.Fprintf(w, "\u001b[33m(context compaction failed: %v — history kept as is)\u001b[0m\n", err)
