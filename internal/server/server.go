@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/anthropics/anthropic-sdk-go"
 
@@ -30,13 +31,19 @@ var indexHTML []byte
 //go:embed assets
 var assetsFS embed.FS
 
-// chatSession is one conversation; its lock serializes turns within it,
-// so different conversations run in parallel.
+// chatSession is one conversation: its tree, its session file, and the
+// lock that serializes turns within it. The tree holds every branch
+// (regenerate grows siblings); the current conversation is the path from
+// the root to the cursor. Turns in different chatSessions run in
+// parallel.
 type chatSession struct {
-	id           string
-	mu           sync.Mutex
-	conversation []anthropic.MessageParam
-	store        *session.Store
+	id    string
+	mu    sync.Mutex
+	tree  *session.Tree
+	store *session.Store
+	// generating reports whether a turn is in flight; read without the
+	// mutex by the session list (atomic, no lock-order hazards).
+	generating atomic.Bool
 }
 
 // Server serves the chat UI and a per-session chat API. Session ids are
@@ -64,6 +71,7 @@ func (s *Server) Start(addr string) error {
 	mux.HandleFunc("/api/session/new", s.handleNewSession)
 	mux.HandleFunc("/api/session/", s.handleSession)
 	mux.HandleFunc("/api/chat", s.handleChat)
+	mux.HandleFunc("/api/regenerate", s.handleRegenerate)
 	mux.HandleFunc("/api/clear", s.handleClear)
 	logging.Infof("Web UI listening on http://%s (multi-session, SIGHUP still reloads config)", displayAddr(addr))
 	return http.ListenAndServe(addr, mux)
@@ -84,7 +92,9 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// no-store：前端迭代频繁，杜绝浏览器缓存旧页面导致的"行为错乱"。
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Write(indexHTML)
 }
 
@@ -126,6 +136,21 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	if infos == nil {
 		infos = []session.Info{}
 	}
+	// Mark sessions with a turn in flight — the authoritative state, so
+	// every browser sees it, not just the one that started the turn.
+	s.mu.Lock()
+	busy := map[string]bool{}
+	for id, cs := range s.active {
+		if cs.generating.Load() {
+			busy[id] = true
+		}
+	}
+	s.mu.Unlock()
+	for i := range infos {
+		if busy[infos[i].ID] {
+			infos[i].Busy = true
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(infos); err != nil {
@@ -133,15 +158,57 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleSession serves one conversation's history (GET /api/session/{id}).
+// handleSession serves one conversation's history (GET
+// /api/session/{id}), and moves its branch position (POST
+// /api/session/{id}/cursor {node} — version switching).
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	suffix := strings.TrimPrefix(r.URL.Path, "/api/session/")
+	if strings.HasSuffix(suffix, "/cursor") {
+		s.handleCursor(w, r, strings.TrimSuffix(suffix, "/cursor"))
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/session/")
+	if !session.ValidID(suffix) {
+		http.NotFound(w, r)
+		return
+	}
+	cs, err := s.loadSession(suffix)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	cs.mu.Lock()
+	views := treeViews(cs.tree)
+	cs.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(struct {
+		ID       string        `json:"id"`
+		Messages []messageView `json:"messages"`
+	}{ID: suffix, Messages: views}); err != nil {
+		logging.Errorf("Encoding session history: %v", err)
+	}
+}
+
+// handleCursor switches a conversation to another sibling branch.
+func (s *Server) handleCursor(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
 	if !session.ValidID(id) {
 		http.NotFound(w, r)
+		return
+	}
+	var req struct {
+		Node string `json:"node"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Node == "" {
+		http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
 		return
 	}
 	cs, err := s.loadSession(id)
@@ -150,17 +217,20 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cs.mu.Lock()
-	messages := messageViews(cs.conversation)
-	cs.mu.Unlock()
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	if err := json.NewEncoder(w).Encode(struct {
-		ID       string        `json:"id"`
-		Messages []messageView `json:"messages"`
-	}{ID: id, Messages: messages}); err != nil {
-		logging.Errorf("Encoding session history: %v", err)
+	defer cs.mu.Unlock()
+	if cs.generating.Load() {
+		http.Error(w, `{"error":"回复进行中，请稍候"}`, http.StatusConflict)
+		return
 	}
+	if !cs.tree.SetCursor(req.Node) {
+		http.Error(w, `{"error":"unknown node"}`, http.StatusBadRequest)
+		return
+	}
+	if err := cs.store.AppendCursor(req.Node); err != nil {
+		logging.Errorf("Failed to persist cursor move: %v", err)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"ok":true}`))
 }
 
 // handleNewSession allocates a fresh session id without creating a file.
@@ -232,13 +302,132 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		cs.store = store
 	}
-	updated, err := s.agent.HandleUserMessage(r.Context(), out, cs.conversation, req.Message, cs.store)
+	conversation := cs.tree.Path()
+	cs.generating.Store(true)
+	updated, err := s.agent.HandleUserMessage(r.Context(), out, conversation, req.Message, cs.store)
+	cs.generating.Store(false)
 	if err != nil {
 		fmt.Fprintf(out, "\n[error] %v\n", err)
 		s.dropIfEmpty(cs)
 		return // keep the previous conversation on error
 	}
-	cs.conversation = updated
+	syncTree(cs.tree, conversation, updated)
+}
+
+// handleRegenerate redoes the conversation's last turn: the branch is
+// rewound to the parent of the last user message (making the new turn a
+// sibling of the old one), and the same user message is re-sent. The
+// response streams like /api/chat.
+func (s *Server) handleRegenerate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !session.ValidID(req.SessionID) {
+		http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+		return
+	}
+	cs, err := s.loadSession(req.SessionID)
+	if err != nil {
+		http.Error(w, `{"error":"session not found"}`, http.StatusNotFound)
+		return
+	}
+
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	out := &flushWriter{w: w, flusher: flusher}
+
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.store == nil {
+		http.Error(w, `{"error":"没有可重新生成的回复"}`, http.StatusBadRequest)
+		return
+	}
+	path := cs.tree.PathNodes()
+	// The last user message carrying text is the question to re-ask;
+	// everything after it — assistant replies, tool activity, even a
+	// failed turn's trailing messages — is regenerated with it, so
+	// regenerate works after tool-using turns and any number of times.
+	qIdx := -1
+	for i := len(path) - 1; i >= 0; i-- {
+		if string(path[i].Msg.Role) == "user" && userText(path[i].Msg) != "" {
+			qIdx = i
+			break
+		}
+	}
+	if qIdx < 0 {
+		http.Error(w, `{"error":"没有可重新生成的回复"}`, http.StatusBadRequest)
+		return
+	}
+	text := userText(path[qIdx].Msg)
+
+	// Rewind the branch to just before the question; the engine then
+	// appends a fresh turn that grows as a sibling of the replaced one.
+	rewindTo := ""
+	if qIdx > 0 {
+		rewindTo = path[qIdx-1].ID
+	}
+	cs.tree.SetCursor(rewindTo)
+	if err := cs.store.AppendCursor(rewindTo); err != nil {
+		logging.Errorf("Failed to persist regenerate rewind: %v", err)
+	}
+	conversation := cs.tree.Path()
+	cs.generating.Store(true)
+	updated, err := s.agent.HandleUserMessage(r.Context(), out, conversation, text, cs.store)
+	cs.generating.Store(false)
+	if err != nil {
+		fmt.Fprintf(out, "\n[error] %v\n", err)
+		return
+	}
+	syncTree(cs.tree, conversation, updated)
+}
+
+// syncTree folds an engine turn's result back into the session tree,
+// matching what replay reconstructs from the log. A compaction inside the
+// turn replaces the whole tree; otherwise the turn's messages are
+// appended under the (possibly rewound) cursor.
+func syncTree(t *session.Tree, before, after []anthropic.MessageParam) {
+	compacted := len(before) > 0 && (len(after) == 0 || !sameMessage(before[0], after[0]))
+	if compacted {
+		t.Nodes = nil
+		t.Cursor = ""
+		for _, m := range after {
+			t.Append(m)
+		}
+		return
+	}
+	for _, m := range after[len(before):] {
+		t.Append(m)
+	}
+}
+
+// sameMessage reports whether two messages are identical.
+func sameMessage(a, b anthropic.MessageParam) bool {
+	ja, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	jb, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return string(ja) == string(jb)
+}
+
+// userText extracts an engine user message's text.
+func userText(m anthropic.MessageParam) string {
+	var texts []string
+	for _, block := range m.Content {
+		if block.OfText != nil && block.OfText.Text != "" {
+			texts = append(texts, block.OfText.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
 }
 
 // handleClear resets one conversation: body {"sessionId": "..."}.
@@ -260,7 +449,12 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cs.mu.Lock()
-	cs.conversation = nil
+	if cs.generating.Load() {
+		cs.mu.Unlock()
+		http.Error(w, `{"error":"回复进行中，请稍候"}`, http.StatusConflict)
+		return
+	}
+	cs.tree = &session.Tree{}
 	s.agent.PersistClear(cs.store)
 	cs.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
@@ -270,7 +464,7 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 // newSession allocates an id into the active set; its file and store come
 // with the first message.
 func (s *Server) newSession() *chatSession {
-	cs := &chatSession{id: session.AllocateID()}
+	cs := &chatSession{id: session.AllocateID(), tree: &session.Tree{}}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -303,7 +497,7 @@ func (s *Server) loadSession(id string) (*chatSession, error) {
 	s.mu.Unlock()
 
 	path := filepath.Join(s.sessionsDir, id+".jsonl")
-	conversation, err := session.Load(path)
+	tree, err := session.LoadTree(path)
 	if err != nil {
 		return nil, err
 	}
@@ -311,7 +505,7 @@ func (s *Server) loadSession(id string) (*chatSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	cs := &chatSession{id: id, conversation: conversation, store: store}
+	cs := &chatSession{id: id, tree: tree, store: store}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -327,7 +521,7 @@ func (s *Server) loadSession(id string) (*chatSession, error) {
 // dropIfEmpty removes a session left empty by a failed or aborted first
 // turn, so orphan files don't pollute the sessions dir and list.
 func (s *Server) dropIfEmpty(cs *chatSession) {
-	if len(cs.conversation) > 0 {
+	if len(cs.tree.Path()) > 0 {
 		return
 	}
 	// A never-messaged id (allocated, no file yet): just forget it.
@@ -355,47 +549,72 @@ func (s *Server) dropIfEmpty(cs *chatSession) {
 
 // messageView is one rendered message: the role plus a text rendering of
 // its content blocks. Thinking is carried separately so the UI can render
-// it as a collapsible section.
+// it as a collapsible section. ID and Versions expose the branch
+// structure for version switching.
 type messageView struct {
-	Role     string `json:"role"`
-	Text     string `json:"text"`
-	Thinking string `json:"thinking,omitempty"`
+	Role     string        `json:"role"`
+	Text     string        `json:"text"`
+	Thinking string        `json:"thinking,omitempty"`
+	ID       string        `json:"id,omitempty"`
+	Versions []versionView `json:"versions,omitempty"`
 }
 
-// messageViews renders a conversation for the UI; full fidelity stays in
-// the session files.
-func messageViews(conversation []anthropic.MessageParam) []messageView {
+// versionView names one sibling branch under the same parent.
+type versionView struct {
+	ID      string `json:"id"`
+	Current bool   `json:"current"`
+}
+
+// treeViews renders the current branch of the tree for the UI, marking
+// nodes that have sibling branches; full fidelity stays in the session
+// files.
+func treeViews(t *session.Tree) []messageView {
 	views := []messageView{}
-	for _, m := range conversation {
-		var lines []string
-		var thinking string
-		for _, block := range m.Content {
-			switch {
-			case block.OfThinking != nil && block.OfThinking.Thinking != "":
-				thinking += block.OfThinking.Thinking
-			case block.OfText != nil && block.OfText.Text != "":
-				lines = append(lines, block.OfText.Text)
-			case block.OfToolUse != nil:
-				// Input is any (the raw JSON value); re-marshal it for
-				// display.
-				input := ""
-				if data, err := json.Marshal(block.OfToolUse.Input); err == nil {
-					input = string(data)
-				}
-				if len(input) > 120 {
-					input = input[:120] + "..."
-				}
-				lines = append(lines, fmt.Sprintf("tool: %s(%s)", block.OfToolUse.Name, input))
-			case block.OfToolResult != nil:
-				lines = append(lines, "result: "+toolResultText(block.OfToolResult))
-			}
-		}
-		if len(lines) == 0 && thinking == "" {
+	for _, n := range t.PathNodes() {
+		v := messageViewOf(n.Msg)
+		if v == nil {
 			continue
 		}
-		views = append(views, messageView{Role: string(m.Role), Text: strings.Join(lines, "\n"), Thinking: thinking})
+		v.ID = n.ID
+		if siblings := t.Children(n.Parent); len(siblings) > 1 {
+			for _, sib := range siblings {
+				v.Versions = append(v.Versions, versionView{ID: sib, Current: sib == n.ID})
+			}
+		}
+		views = append(views, *v)
 	}
 	return views
+}
+
+// messageViewOf renders one message's content blocks.
+func messageViewOf(m anthropic.MessageParam) *messageView {
+	var lines []string
+	var thinking string
+	for _, block := range m.Content {
+		switch {
+		case block.OfThinking != nil && block.OfThinking.Thinking != "":
+			thinking += block.OfThinking.Thinking
+		case block.OfText != nil && block.OfText.Text != "":
+			lines = append(lines, block.OfText.Text)
+		case block.OfToolUse != nil:
+			// Input is any (the raw JSON value); re-marshal it for
+			// display.
+			input := ""
+			if data, err := json.Marshal(block.OfToolUse.Input); err == nil {
+				input = string(data)
+			}
+			if len(input) > 120 {
+				input = input[:120] + "..."
+			}
+			lines = append(lines, fmt.Sprintf("tool: %s(%s)", block.OfToolUse.Name, input))
+		case block.OfToolResult != nil:
+			lines = append(lines, "result: "+toolResultText(block.OfToolResult))
+		}
+	}
+	if len(lines) == 0 && thinking == "" {
+		return nil
+	}
+	return &messageView{Role: string(m.Role), Text: strings.Join(lines, "\n"), Thinking: thinking}
 }
 
 // toolResultText renders a tool_result block's content as text, truncated.

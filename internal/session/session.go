@@ -39,6 +39,8 @@ type Info struct {
 	Title    string    `json:"title"`
 	Messages int       `json:"messages"`
 	Updated  time.Time `json:"updated"`
+	// Busy is set by the server for sessions with a turn in flight.
+	Busy bool `json:"busy,omitempty"`
 }
 
 // ValidID reports whether id is a well-formed session id.
@@ -64,11 +66,13 @@ func NewWithID(dir, id string) (*Store, error) {
 }
 
 // Event types: "message" appends one message on replay; "compact" and
-// "clear" replace the replayed state.
+// "clear" replace the replayed state; "cursor" moves the branch position
+// (regenerate rewinds it, version switching moves it).
 const (
 	EventMessage = "message"
 	EventCompact = "compact"
 	EventClear   = "clear"
+	EventCursor  = "cursor"
 )
 
 // Event is one JSONL line in a session file.
@@ -79,6 +83,93 @@ type Event struct {
 	Message *anthropic.MessageParam `json:"message,omitempty"`
 	// Conversation is the post-compaction history for "compact" events.
 	Conversation []anthropic.MessageParam `json:"conversation,omitempty"`
+	// Node is the branch position for "cursor" events ("" = root).
+	Node string `json:"node,omitempty"`
+}
+
+// Node is one message in the replayed conversation tree. Ids are assigned
+// by arrival order at replay; a message's parent is the cursor position
+// at the time it was recorded, which is how branching emerges: rewind the
+// cursor (regenerate), and the next turn grows a sibling.
+type Node struct {
+	ID     string                 `json:"id"`
+	Parent string                 `json:"parent,omitempty"`
+	Msg    anthropic.MessageParam `json:"message"`
+}
+
+// Tree is a replayed session: message nodes in arrival order plus the
+// current branch position.
+type Tree struct {
+	Nodes  []Node
+	Cursor string
+}
+
+// Append adds a message node under the current cursor and advances the
+// cursor to it.
+func (t *Tree) Append(m anthropic.MessageParam) Node {
+	id := fmt.Sprintf("x%d", len(t.Nodes))
+	t.Nodes = append(t.Nodes, Node{ID: id, Parent: t.Cursor, Msg: m})
+	t.Cursor = id
+	return t.Nodes[len(t.Nodes)-1]
+}
+
+// SetCursor moves the branch position; false if the node is unknown.
+func (t *Tree) SetCursor(id string) bool {
+	if id != "" && t.Node(id) == nil {
+		return false
+	}
+	t.Cursor = id
+	return true
+}
+
+// Node returns the node with the given id, or nil.
+func (t *Tree) Node(id string) *Node {
+	for i := range t.Nodes {
+		if t.Nodes[i].ID == id {
+			return &t.Nodes[i]
+		}
+	}
+	return nil
+}
+
+// Children returns the ids of all nodes parented to parentID.
+func (t *Tree) Children(parentID string) []string {
+	var ids []string
+	for _, n := range t.Nodes {
+		if n.Parent == parentID {
+			ids = append(ids, n.ID)
+		}
+	}
+	return ids
+}
+
+// PathNodes returns the conversation on the current branch: root to
+// cursor.
+func (t *Tree) PathNodes() []Node {
+	var stack []Node
+	for cur := t.Cursor; cur != ""; {
+		n := t.Node(cur)
+		if n == nil {
+			break
+		}
+		stack = append(stack, *n)
+		cur = n.Parent
+	}
+	nodes := make([]Node, len(stack))
+	for i, n := range stack {
+		nodes[len(stack)-1-i] = n
+	}
+	return nodes
+}
+
+// Path returns the current branch's conversation.
+func (t *Tree) Path() []anthropic.MessageParam {
+	nodes := t.PathNodes()
+	msgs := make([]anthropic.MessageParam, len(nodes))
+	for i, n := range nodes {
+		msgs[i] = n.Msg
+	}
+	return msgs
 }
 
 // Store appends events to one session file.
@@ -147,6 +238,12 @@ func (s *Store) AppendClear() error {
 	return s.append(Event{Timestamp: time.Now().UTC(), Type: EventClear})
 }
 
+// AppendCursor records a branch-position change: regenerate rewinds the
+// cursor to a branch point, version switching moves it between siblings.
+func (s *Store) AppendCursor(node string) error {
+	return s.append(Event{Timestamp: time.Now().UTC(), Type: EventCursor, Node: node})
+}
+
 // append writes one event as one JSONL line.
 func (s *Store) append(ev Event) error {
 	if err := s.enc.Encode(ev); err != nil {
@@ -163,18 +260,20 @@ func (s *Store) Close() error {
 	return s.file.Close()
 }
 
-// Load replays a session file into a conversation. A malformed (typically
-// crash-truncated) line ends the replay with what came before it; unknown
-// event types are skipped.
-func Load(path string) ([]anthropic.MessageParam, error) {
+// LoadTree replays a session file into a conversation tree. Messages
+// chain onto the current cursor; "cursor" events move it, which is what
+// makes regenerated turns siblings of the ones they replaced. A
+// malformed (typically crash-truncated) line ends the replay with what
+// came before it; unknown event types are skipped.
+func LoadTree(path string) (*Tree, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening session file %s: %w", path, err)
 	}
 	defer f.Close()
 
+	tree := &Tree{}
 	dec := json.NewDecoder(f)
-	var conversation []anthropic.MessageParam
 	for {
 		var ev Event
 		err := dec.Decode(&ev)
@@ -182,23 +281,43 @@ func Load(path string) ([]anthropic.MessageParam, error) {
 			break
 		}
 		if err != nil {
-			logging.Warnf("Session %s: stopping replay at malformed event (%d messages recovered): %v", path, len(conversation), err)
+			logging.Warnf("Session %s: stopping replay at malformed event (%d messages recovered): %v", path, len(tree.Nodes), err)
 			break
 		}
 		switch ev.Type {
 		case EventMessage:
 			if ev.Message != nil {
-				conversation = append(conversation, *ev.Message)
+				tree.Append(*ev.Message)
+			}
+		case EventCursor:
+			if !tree.SetCursor(ev.Node) {
+				logging.Warnf("Session %s: unknown cursor node %q", path, ev.Node)
 			}
 		case EventCompact:
-			conversation = append([]anthropic.MessageParam{}, ev.Conversation...)
+			// Compaction starts a new root chain: the payload replaces
+			// the tree, later messages continue from it.
+			tree.Nodes = nil
+			tree.Cursor = ""
+			for _, m := range ev.Conversation {
+				tree.Append(m)
+			}
 		case EventClear:
-			conversation = nil
+			tree.Nodes = nil
+			tree.Cursor = ""
 		default:
 			logging.Warnf("Session %s: skipping unknown event type %q", path, ev.Type)
 		}
 	}
-	return conversation, nil
+	return tree, nil
+}
+
+// Load replays a session file into the current branch's conversation.
+func Load(path string) ([]anthropic.MessageParam, error) {
+	tree, err := LoadTree(path)
+	if err != nil {
+		return nil, err
+	}
+	return tree.Path(), nil
 }
 
 // Latest returns the most recent session file in dir.

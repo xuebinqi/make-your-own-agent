@@ -185,6 +185,89 @@ func TestOpenMissingFile(t *testing.T) {
 	}
 }
 
+func TestTreeRegenerate(t *testing.T) {
+	st := newTestStore(t)
+	// First turn: user + assistant.
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("问题")))
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("答案A")))
+	// Regenerate: rewind the cursor to the branch point (the parent of
+	// the user message — the root here), then a second turn grows a
+	// sibling branch.
+	st.AppendCursor("")
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("问题")))
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("答案B")))
+
+	tree, err := LoadTree(st.Path())
+	if err != nil {
+		t.Fatalf("LoadTree: %v", err)
+	}
+	// Current path is the regenerated branch.
+	path := tree.PathNodes()
+	if len(path) != 2 || textOf(t, path[1].Msg) != "答案B" {
+		for i, n := range path {
+			t.Logf("path[%d] = %q", i, textOf(t, n.Msg))
+		}
+		t.Fatalf("path has %d messages, want the regenerated branch", len(path))
+	}
+	// The first turn's messages are siblings of the regenerated user
+	// message (both parented to the root).
+	if got := len(tree.Children("")); got != 2 {
+		t.Errorf("root has %d children, want 2 sibling branches", got)
+	}
+
+	// Switching the cursor back to the first branch's tip restores 答案A.
+	firstBranchTip := tree.Children("x0")[0] // the a1 node under the first user message
+	tree.SetCursor(firstBranchTip)
+	if textOf(t, tree.PathNodes()[1].Msg) != "答案A" {
+		t.Errorf("version switch did not restore the original answer")
+	}
+}
+
+func TestTreeCursorPersistence(t *testing.T) {
+	st := newTestStore(t)
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("q1")))
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("a1")))
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("q2")))
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("a2")))
+	// Rewind to the node holding q1 (x0) — replay must honor it.
+	if err := st.AppendCursor("x0"); err != nil {
+		t.Fatalf("AppendCursor: %v", err)
+	}
+
+	tree, err := LoadTree(st.Path())
+	if err != nil {
+		t.Fatalf("LoadTree: %v", err)
+	}
+	path := tree.PathNodes()
+	if len(path) != 1 || textOf(t, path[0].Msg) != "q1" {
+		t.Fatalf("path after cursor rewind = %d messages, want 1 (q1)", len(path))
+	}
+	// Messages appended after the rewind chain onto the cursor, not the
+	// arrival tail.
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("a1-v2")))
+	tree2, _ := LoadTree(st.Path())
+	if got := len(tree2.Children("x0")); got != 2 {
+		t.Errorf("q1 has %d children, want 2 (a1 and the regenerated a1-v2)", got)
+	}
+}
+
+func TestTreeCompactRestartsRoot(t *testing.T) {
+	st := newTestStore(t)
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("旧历史")))
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("继续")))
+	st.AppendCompact([]anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("[摘要]"))})
+	st.AppendMessage(anthropic.NewUserMessage(anthropic.NewTextBlock("新消息")))
+
+	tree, err := LoadTree(st.Path())
+	if err != nil {
+		t.Fatalf("LoadTree: %v", err)
+	}
+	path := tree.PathNodes()
+	if len(path) != 2 || textOf(t, path[0].Msg) != "[摘要]" {
+		t.Fatalf("post-compact path = %v, want [摘要, 新消息]", path)
+	}
+}
+
 func TestList(t *testing.T) {
 	dir := t.TempDir()
 

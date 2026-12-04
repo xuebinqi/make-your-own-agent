@@ -167,6 +167,14 @@
   }
   .msg { display: flex; }
   .msg.user { justify-content: flex-end; }
+  .msg.sys { justify-content: flex-start; }
+  .msg.sys .bubble {
+    background: var(--bg);
+    border: 1px dashed var(--border);
+    color: var(--text-dim);
+    font-size: 13px;
+    max-width: 70%;
+  }
   .bubble {
     max-width: 82%;
     border-radius: 12px;
@@ -334,6 +342,42 @@
     font-size: 12px;
     color: var(--text-dim);
   }
+
+  /* ---- 消息操作（重新生成 / 版本切换） ---- */
+  .msg-actions {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    margin-top: 6px;
+  }
+  .act-btn {
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text-dim);
+    border-radius: 6px;
+    padding: 2px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .act-btn:hover { color: var(--text); border-color: var(--text-dim); }
+  .versions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .versions button {
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text-dim);
+    border-radius: 5px;
+    width: 22px;
+    height: 20px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .versions button:hover { color: var(--text); border-color: var(--text-dim); }
 
   /* ---- toast ---- */
   #toast {
@@ -517,13 +561,17 @@ function renderView(k) {
   const v = ensureView(k);
   chat.innerHTML = '';
   for (const m of v.messages) {
-    const bubble = addMsg(m.role === 'user' ? 'user' : 'agent');
+    // 工具结果回显渲染为灰色系统气泡，避免看起来像用户发的新消息。
+    const isResultEcho = m.role === 'user' && m.text.startsWith('result: ');
+    const bubble = addMsg(isResultEcho ? 'sys' : (m.role === 'user' ? 'user' : 'agent'));
     if (m.role === 'agent') {
       renderAgent(bubble, m, v.streaming);
+      addVersionSwitcher(bubble, m);
     } else {
       bubble.textContent = m.text;
     }
   }
+  if (!v.streaming) addRegenerateButton(v);
   // 流式气泡的句柄，供 chunk 原位更新。
   const last = v.messages[v.messages.length - 1];
   if (v.streaming && last && last.role === 'agent') {
@@ -532,6 +580,53 @@ function renderView(k) {
     v.el = null;
   }
   chat.parentElement.scrollTop = chat.parentElement.scrollHeight;
+}
+
+// addVersionSwitcher：有兄弟分支的消息挂 ‹ n/m › 切换器。
+function addVersionSwitcher(bubble, m) {
+  if (!m.versions || m.versions.length < 2) return;
+  const cur = m.versions.findIndex(x => x.id === m.id);
+  if (cur < 0) return;
+  const row = document.createElement('div');
+  row.className = 'versions';
+  const prev = document.createElement('button');
+  prev.textContent = '‹';
+  const label = document.createElement('span');
+  label.textContent = (cur + 1) + '/' + m.versions.length;
+  const next = document.createElement('button');
+  next.textContent = '›';
+  const go = (i) => {
+    if (i >= 0 && i < m.versions.length && m.versions[i].id !== m.id) {
+      switchVersion(m.versions[i].id);
+    }
+  };
+  prev.addEventListener('click', () => go(cur - 1));
+  next.addEventListener('click', () => go(cur + 1));
+  row.appendChild(prev);
+  row.appendChild(label);
+  row.appendChild(next);
+  bubble.appendChild(row);
+}
+
+// addRegenerateButton：最后一条 agent 消息挂"重新生成"。
+function addRegenerateButton(v) {
+  const msgs = v.messages;
+  let lastAgent = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role === 'agent') { lastAgent = i; break; }
+  }
+  if (lastAgent <= 0 || msgs[lastAgent - 1].role !== 'user') return;
+  const bubbles = chat.querySelectorAll('.msg.agent .bubble');
+  const bubble = bubbles[bubbles.length - 1];
+  if (!bubble || bubble.querySelector('.act-btn')) return;
+  const row = document.createElement('div');
+  row.className = 'msg-actions';
+  const btn = document.createElement('button');
+  btn.className = 'act-btn';
+  btn.textContent = '🔄 重新生成';
+  btn.addEventListener('click', regenerate);
+  row.appendChild(btn);
+  bubble.appendChild(row);
 }
 
 function addMsg(role) {
@@ -657,9 +752,10 @@ function renderSessions(sessions) {
     count.className = 's-count';
     count.textContent = s.messages + ' 条';
     const badge = document.createElement('span');
-    if (inflight.has(s.id)) {
+    // 生成中标识：本地 inflight 或服务端 busy（跨标签页权威状态）。
+    if (inflight.has(s.id) || s.busy) {
       badge.className = 'badge running';
-      badge.textContent = '进行中';
+      badge.textContent = '生成中';
     } else {
       badge.className = 'badge done';
       badge.textContent = '已完成';
@@ -686,7 +782,7 @@ async function switchSession(id, opts = {}) {
       const res = await fetch('/api/session/' + encodeURIComponent(id));
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
-      views[id] = { messages: (data.messages || []).map(m => ({ role: m.role, text: m.text, thinking: m.thinking || '' })), streaming: false, el: null };
+      views[id] = { messages: (data.messages || []).map(mapMsg), streaming: false, el: null };
     } catch (e) {
       // 从未发过消息的 id 没有文件：当作该 id 下的空会话。
       views[id] = { messages: [], streaming: false, el: null };
@@ -716,34 +812,59 @@ function busyNow() {
   return sessionId !== null && views[sessionId] && views[sessionId].streaming;
 }
 
-async function send() {
-  const text = input.value.trim();
-  if (!text) return;
-  if (sessionId === null) { alert('会话初始化失败，请刷新页面重试。'); return; }
+// mapMsg：服务端历史消息 → 前端视图消息。服务端使用协议角色
+// "assistant"，前端统一为 "agent"。
+function mapMsg(m) {
+  const role = m.role === 'assistant' ? 'agent' : m.role;
+  return { role, text: m.text, thinking: m.thinking || '', id: m.id || '', versions: m.versions || null };
+}
+
+// switchVersion：切换到同级另一条分支（版本切换）。
+async function switchVersion(nodeId) {
   if (busyNow()) return;
   const k = sessionId;
-  const v = ensureView(k);
-  input.value = '';
-  input.style.height = 'auto';
-
-  v.messages.push({ role: 'user', text });
-  v.messages.push({ role: 'agent', text: '' });
-  v.streaming = true;
-  renderView(k);
-  sendBtn.disabled = true;
-  updateStatus();
-  inflight.add(k);
-
-  // 流式期间的 markdown 重渲染节流：每个 chunk 全量重排是 O(n²)，
-  // 150ms 一次足够顺滑，回合结束时再补一次最终渲染。
-  let renderedAt = 0;
   try {
-    const res = await fetch('/api/chat', {
+    const res = await fetch('/api/session/' + encodeURIComponent(k) + '/cursor', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId: k, message: text }),
+      body: JSON.stringify({ node: nodeId }),
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
+    await refreshCurrent(k);
+  } catch (e) {
+    alert('切换版本失败：' + e.message);
+  }
+}
+
+// refreshCurrent：从服务端重拉当前会话（获得 id 与版本信息）。
+async function refreshCurrent(k) {
+  try {
+    const res = await fetch('/api/session/' + encodeURIComponent(k));
+    if (!res.ok) return;
+    const data = await res.json();
+    views[k] = { messages: (data.messages || []).map(mapMsg), streaming: false, el: null };
+    if (sessionId === k) {
+      renderView(k);
+      updateStatus();
+    }
+  } catch (e) { /* transient */ }
+}
+
+// runTurn：执行一次流式回合（发送与重新生成共用）。
+async function runTurn(k, url, body) {
+  const v = ensureView(k);
+  let renderedAt = 0;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      let detail = '';
+      try { detail = (await res.json()).error || ''; } catch (e) { /* body not json */ }
+      throw new Error('HTTP ' + res.status + (detail ? '：' + detail : ''));
+    }
     const last = v.messages[v.messages.length - 1];
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -778,6 +899,62 @@ async function send() {
     }
     loadSessions();
   }
+}
+
+// 轮询会话列表：后台回合与其他标签页的生成状态实时可见。
+setInterval(loadSessions, 5000);
+
+// 回合开始时立即刷新侧栏（生成中徽标马上出现）。
+async function send() {
+  const text = input.value.trim();
+  if (!text) return;
+  if (sessionId === null) { alert('会话初始化失败，请刷新页面重试。'); return; }
+  if (busyNow()) return;
+  const k = sessionId;
+  const v = ensureView(k);
+  input.value = '';
+  input.style.height = 'auto';
+
+  v.messages.push({ role: 'user', text });
+  v.messages.push({ role: 'agent', text: '', thinking: '' });
+  v.streaming = true;
+  renderView(k);
+  sendBtn.disabled = true;
+  updateStatus();
+  inflight.add(k);
+  loadSessions();
+  await runTurn(k, '/api/chat', { sessionId: k, message: text });
+}
+
+// regenerate：重做最后一个回合。向前找到最后一条真实提问（跳过
+// "result:" 工具回显），其后的内容整体重生成；服务端把游标回退到
+// 该提问之前后重跑，新回答成为旧回答的兄弟分支。
+async function regenerate() {
+  if (sessionId === null) return;
+  if (busyNow()) return;
+  const k = sessionId;
+  const v = ensureView(k);
+  const msgs = v.messages;
+  let qIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role === 'user' && msgs[i].text && !msgs[i].text.startsWith('result:')) {
+      qIdx = i;
+      break;
+    }
+  }
+  if (qIdx < 0) return;
+  const origUserText = msgs[qIdx].text;
+  msgs.length = qIdx;
+  msgs.push({ role: 'user', text: origUserText });
+  msgs.push({ role: 'agent', text: '', thinking: '' });
+  v.streaming = true;
+  renderView(k);
+  sendBtn.disabled = true;
+  updateStatus();
+  inflight.add(k);
+  loadSessions();
+  await runTurn(k, '/api/regenerate', { sessionId: k });
+  if (sessionId === k) refreshCurrent(k);
 }
 
 sendBtn.addEventListener('click', send);
