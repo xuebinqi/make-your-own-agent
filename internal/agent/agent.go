@@ -126,7 +126,7 @@ func (a *Agent) Run(ctx context.Context, conversation []anthropic.MessageParam, 
 		}
 
 		var err error
-		conversation, err = a.HandleUserMessage(ctx, os.Stdout, conversation, userInput, store)
+		conversation, err = a.HandleUserMessage(ctx, &replWriter{w: os.Stdout}, conversation, userInput, store)
 		if err != nil {
 			return err
 		}
@@ -438,6 +438,12 @@ func (a *Agent) callModelStream(ctx context.Context, client *anthropic.Client, p
 				block.Name = event.ContentBlock.Name
 			}
 			blocks = append(blocks, block)
+			if block.Type == "thinking" {
+				// Thinking is delimited so frontends can render it as a
+				// collapsible section; the REPL's writer translates the
+				// markers back into its dim inline format.
+				fmt.Fprint(w, "<thinking>\n")
+			}
 		case "content_block_delta":
 			if int(event.Index) >= len(blocks) {
 				continue
@@ -449,7 +455,6 @@ func (a *Agent) callModelStream(ctx context.Context, client *anthropic.Client, p
 				block.Text += event.Delta.Text
 				fmt.Fprint(w, event.Delta.Text)
 			case "thinking_delta":
-				printPrefixOnce(w, streamed, event.Index, "\u001b[90mAgent(thinking)\u001b[0m: ")
 				block.Thinking += event.Delta.Thinking
 				fmt.Fprint(w, event.Delta.Thinking)
 			case "input_json_delta":
@@ -458,7 +463,9 @@ func (a *Agent) callModelStream(ctx context.Context, client *anthropic.Client, p
 				block.Signature += event.Delta.Signature
 			}
 		case "content_block_stop":
-			if streamed[event.Index] {
+			if int(event.Index) < len(blocks) && blocks[event.Index].Type == "thinking" {
+				fmt.Fprint(w, "\n</thinking>\n")
+			} else if streamed[event.Index] {
 				fmt.Fprintln(w)
 			}
 		case "message_delta":
@@ -509,6 +516,26 @@ func printPrefixOnce(w io.Writer, streamed map[int64]bool, index int64, prefix s
 	}
 	streamed[index] = true
 	fmt.Fprint(w, prefix)
+}
+
+// replWriter translates the stream's thinking delimiters back into the
+// REPL's dim inline format; everything else passes through unchanged.
+type replWriter struct {
+	w io.Writer
+}
+
+func (rw *replWriter) Write(p []byte) (int, error) {
+	switch string(p) {
+	case "<thinking>\n":
+		fmt.Fprint(rw.w, "\u001b[90mAgent(thinking)\u001b[0m: ")
+	case "\n</thinking>\n":
+		fmt.Fprint(rw.w, "\n")
+	default:
+		if _, err := rw.w.Write(p); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
 }
 
 // logJSON marshals v to indented JSON and logs it at debug level.

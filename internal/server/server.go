@@ -4,7 +4,7 @@
 package server
 
 import (
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -23,6 +23,12 @@ import (
 
 //go:embed index.html
 var indexHTML []byte
+
+// assetsFS embeds the front-end libraries (marked, DOMPurify,
+// highlight.js) so the binary serves them without any CDN dependency.
+//
+//go:embed assets
+var assetsFS embed.FS
 
 // chatSession is one conversation; its lock serializes turns within it,
 // so different conversations run in parallel.
@@ -53,6 +59,7 @@ func New(a *agent.Agent, sessionsDir string) *Server {
 func (s *Server) Start(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/assets/", s.handleAssets)
 	mux.HandleFunc("/api/sessions", s.handleSessions)
 	mux.HandleFunc("/api/session/new", s.handleNewSession)
 	mux.HandleFunc("/api/session/", s.handleSession)
@@ -79,6 +86,30 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write(indexHTML)
+}
+
+// handleAssets serves the embedded front-end libraries.
+func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/assets/")
+	if name == "" || strings.Contains(name, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := assetsFS.ReadFile("assets/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	switch {
+	case strings.HasSuffix(name, ".js"):
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	case strings.HasSuffix(name, ".css"):
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Cache-Control", "max-age=86400")
+	w.Write(data)
 }
 
 // handleSessions lists persisted sessions, most recent first.
@@ -166,18 +197,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var cs *chatSession
-	var err error
 	if req.SessionID == "" {
 		cs = s.newSession()
 	} else if !session.ValidID(req.SessionID) {
 		http.Error(w, `{"error":"invalid session id"}`, http.StatusBadRequest)
 		return
 	} else {
-		cs, err = s.loadSession(req.SessionID)
-	}
-	if err != nil {
-		http.Error(w, `{"error":"session not found"}`, http.StatusNotFound)
-		return
+		loaded, err := s.loadSession(req.SessionID)
+		if err != nil {
+			// Unknown-but-valid id (e.g. allocated before a restart and
+			// never messaged): continue as a fresh conversation under the
+			// same id instead of failing the request.
+			loaded = s.registerFresh(req.SessionID)
+		}
+		cs = loaded
 	}
 
 	flusher, _ := w.(http.Flusher)
@@ -245,6 +278,20 @@ func (s *Server) newSession() *chatSession {
 	return cs
 }
 
+// registerFresh registers a chatSession for a valid but unknown id — e.g.
+// one allocated before a restart that was never messaged — so the
+// conversation continues under the same id.
+func (s *Server) registerFresh(id string) *chatSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cs, ok := s.active[id]; ok {
+		return cs
+	}
+	cs := &chatSession{id: id}
+	s.active[id] = cs
+	return cs
+}
+
 // loadSession returns the active session for id, loading it from disk on
 // first use.
 func (s *Server) loadSession(id string) (*chatSession, error) {
@@ -307,10 +354,12 @@ func (s *Server) dropIfEmpty(cs *chatSession) {
 }
 
 // messageView is one rendered message: the role plus a text rendering of
-// its content blocks.
+// its content blocks. Thinking is carried separately so the UI can render
+// it as a collapsible section.
 type messageView struct {
-	Role string `json:"role"`
-	Text string `json:"text"`
+	Role     string `json:"role"`
+	Text     string `json:"text"`
+	Thinking string `json:"thinking,omitempty"`
 }
 
 // messageViews renders a conversation for the UI; full fidelity stays in
@@ -319,8 +368,11 @@ func messageViews(conversation []anthropic.MessageParam) []messageView {
 	views := []messageView{}
 	for _, m := range conversation {
 		var lines []string
+		var thinking string
 		for _, block := range m.Content {
 			switch {
+			case block.OfThinking != nil && block.OfThinking.Thinking != "":
+				thinking += block.OfThinking.Thinking
 			case block.OfText != nil && block.OfText.Text != "":
 				lines = append(lines, block.OfText.Text)
 			case block.OfToolUse != nil:
@@ -338,10 +390,10 @@ func messageViews(conversation []anthropic.MessageParam) []messageView {
 				lines = append(lines, "result: "+toolResultText(block.OfToolResult))
 			}
 		}
-		if len(lines) == 0 {
+		if len(lines) == 0 && thinking == "" {
 			continue
 		}
-		views = append(views, messageView{Role: string(m.Role), Text: strings.Join(lines, "\n")})
+		views = append(views, messageView{Role: string(m.Role), Text: strings.Join(lines, "\n"), Thinking: thinking})
 	}
 	return views
 }
